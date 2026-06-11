@@ -42,6 +42,6 @@ def test_prompt_addendum_mentions_vocabulary_and_replacements():
 
 
 def test_apply_text_corrections_accepts_plain_data():
-    data = {"vocabulary": ["AM Engenharia"], "replacements": [{"from": "a m engenharia", "to": "AM Engenharia"}]}
+    data = {"vocabulary": ["Supabase"], "replacements": [{"from": "super base", "to": "Supabase"}]}
 
-    assert apply_text_corrections("a m engenharia", data) == "AM Engenharia"
+    assert apply_text_corrections("super base", data) == "Supabase"

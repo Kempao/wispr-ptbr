@@ -28,7 +28,7 @@ def test_build_history_stats_counts_words_days_and_wpm():
 def test_format_dictionary_entries_combines_vocabulary_and_replacements():
     entries = format_dictionary_entries(
         {
-            "vocabulary": ["Windows", "AM Engenharia"],
+            "vocabulary": ["Windows", "Supabase"],
             "replacements": [{"from": "Indos", "to": "Windows"}],
         }
     )
@@ -36,7 +36,7 @@ def test_format_dictionary_entries_combines_vocabulary_and_replacements():
     labels = [entry.label for entry in entries]
 
     assert "Windows ✨" in labels
-    assert "AM Engenharia ✨" in labels
+    assert "Supabase ✨" in labels
     assert "Indos → Windows" in labels
 
 

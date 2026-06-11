@@ -1,15 +1,13 @@
 {
-  "model": "small",
+  "model": "base",
   "backend": "faster-whisper",
   "compute_type": "int8",
   "cpu_threads": 8,
   "beam_size": 1,
   "language": "pt",
   "task": "transcribe",
-  "initial_prompt": "Transcrição natural em português brasileiro. Use pontuação clara. Preserve termos técnicos, nomes de produtos, atalhos de teclado, comandos e expressões em inglês quando forem falados. Prefira grafias como Windows, Ctrl+Win, Windows Search, OpenAI, Whisper, ChatGPT e AM Engenharia quando fizerem sentido.",
-  "hotkeys": [
-    "ctrl+windows"
-  ],
+  "initial_prompt": "Transcrição natural em português brasileiro. Use pontuação clara. Preserve termos técnicos, nomes de produtos, atalhos de teclado, comandos e expressões em inglês quando forem falados. Prefira grafias cadastradas no dicionário quando fizerem sentido.",
+  "hotkeys": ["ctrl+windows"],
   "hotkey_mode": "native_hook",
   "suppress_hotkey": true,
   "log_hotkey_events": false,
@@ -29,7 +27,7 @@
   "history_enabled": true,
   "history_db": "history.sqlite3",
   "tray_enabled": true,
-  "tray_icon": "",
+  "tray_icon": "app.ico",
   "show_notifications": true,
   "overlay_enabled": true,
   "overlay_position": "bottom_center",
@@ -57,5 +55,10 @@
   "repetition_collapse_keep": 1,
   "no_speech_threshold": 0.6,
   "logprob_threshold": -1.0,
-  "compression_ratio_threshold": 2.4
+  "compression_ratio_threshold": 2.4,
+  "pause_chunking_enabled": true,
+  "pause_chunk_silence_seconds": 0.85,
+  "pause_chunk_silence_rms": 0.008,
+  "pause_chunk_min_seconds": 3.0,
+  "pause_chunk_max_seconds": 18.0
 }

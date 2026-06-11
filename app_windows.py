@@ -465,7 +465,7 @@ def open_main_window(parent, config: dict, *, initial_tab: str = "home"):
                 tk.Label(fields, text="Grafia exata", bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(anchor="w")
                 entry = tk.Entry(fields, textvariable=term_var, bg="#fbfaf8", relief="solid", bd=1, font=("Segoe UI", 11))
                 entry.pack(fill="x", ipady=8, pady=(4, 8))
-                tk.Label(fields, text="Exemplo: AM Engenharia, Supabase, DevTools, LTCAT.", bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+                tk.Label(fields, text="Exemplo: Supabase, DevTools, LTCAT, nome da sua empresa.", bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
                 entry.focus_set()
             else:
                 grid = tk.Frame(fields, bg=CARD_BG)

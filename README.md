@@ -3,27 +3,139 @@
 Ditado local para Windows em português brasileiro.
 
 - Segure `Ctrl+Win` para gravar.
-- Solte para transcrever.
-- O texto é colado automaticamente na janela ativa.
+- Fale normalmente.
+- Solte `Ctrl+Win` para colar a transcrição na janela ativa.
 - Roda localmente com `faster-whisper`.
-- Mantém histórico e dicionário/correções no seu próprio computador.
-
-## Requisitos
-
-- Windows 10 ou 11.
-- Git.
-- Python 3.11.
-- Microfone configurado no Windows.
-- Internet na primeira execução para baixar o modelo escolhido.
-
-Observação:
-
-- O backend padrão é `faster-whisper`, então não precisa instalar `ffmpeg` para o uso normal.
-- `ffmpeg` só é necessário se você trocar o backend para `openai-whisper`.
+- Histórico e dicionário ficam no seu computador.
+- Tem modo de baixa latência por pausas: enquanto você ainda segura a hotkey, o app já transcreve pedaços quando detecta pausas naturais.
 
 ## Instalação rápida
 
 No PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Kempao/wispr-ptbr/main/install.ps1 -OutFile "$env:TEMP\install-wispr-ptbr.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:TEMP\install-wispr-ptbr.ps1"
+```
+
+O instalador:
+
+- baixa o `WisprPTBR.zip` da última release;
+- extrai em `%USERPROFILE%\wispr-ptbr`;
+- cria `config.json` e `corrections.json` se ainda não existirem;
+- cria atalhos na Área de Trabalho e no Menu Iniciar;
+- adiciona autostart no login;
+- inicia o app.
+
+## Como usar
+
+- Abra qualquer campo de texto.
+- Segure `Ctrl+Win`.
+- Fale.
+- Solte `Ctrl+Win`.
+- O texto transcrito será colado automaticamente.
+
+Se o app ativo estiver rodando como Administrador, rode o Wispr PT-BR como Administrador também; o Windows bloqueia paste/hotkey entre níveis diferentes de privilégio.
+
+## Baixa latência por pausas
+
+O Whisper local não é streaming real palavra por palavra no modelo usado aqui.
+
+A otimização implementada é pause-aware:
+
+- o microfone continua gravando enquanto você segura `Ctrl+Win`;
+- quando o app detecta uma pausa natural, salva aquele trecho como segmento;
+- esse segmento começa a ser transcrito em background;
+- quando você solta a hotkey, o app transcreve só o trecho final que ainda faltava;
+- no fim, junta os segmentos na ordem correta e cola uma única transcrição.
+
+Isso reduz principalmente a espera em ditados médios/longos. Em frases muito curtas, o ganho é menor porque quase tudo ainda acontece depois de soltar.
+
+Configurações relevantes em `config.json`:
+
+```json
+"pause_chunking_enabled": true,
+"pause_chunk_silence_seconds": 0.85,
+"pause_chunk_silence_rms": 0.008,
+"pause_chunk_min_seconds": 3.0,
+"pause_chunk_max_seconds": 18.0
+```
+
+## Modelo padrão
+
+O padrão é `base`, priorizando baixa latência.
+
+Troque em `config.json` se quiser:
+
+- `tiny`: mais rápido, menos qualidade.
+- `base`: rápido, default atual.
+- `small`: melhor PT-BR, mais lento.
+- `medium`: mais qualidade, bem mais lento.
+- `large-v3` / `turbo`: pesado; melhor com GPU ou CPU forte.
+
+Depois de mudar o modelo, reinicie o app pela bandeja ou rode novamente.
+
+## Dicionário e correções
+
+Arquivo local:
+
+```text
+%USERPROFILE%\wispr-ptbr\corrections.json
+```
+
+Dois tipos de entrada:
+
+- Vocabulário: força grafia preferida quando o termo aparecer.
+- Correções: substitui interpretações erradas depois da transcrição.
+
+Exemplo:
+
+```json
+{
+  "version": 1,
+  "vocabulary": ["Windows", "Ctrl+Win", "ChatGPT"],
+  "replacements": [
+    { "from": "Indos", "to": "Windows" }
+  ]
+}
+```
+
+Também dá para abrir pela bandeja:
+
+- clique com botão direito no ícone do Wispr PT-BR;
+- clique em `Dicionário`.
+
+## Painel, histórico e logs
+
+Pela bandeja do Windows:
+
+- `Abrir painel`: home, histórico, dicionário e configurações.
+- `Histórico`: últimas transcrições.
+- `Dicionário`: termos e substituições.
+- `Config`: abre `config.json`.
+- `Logs`: abre a pasta de logs.
+- `Reiniciar Wispr`: reinicia o app.
+- `Parar Wispr`: encerra o app.
+
+Arquivos locais:
+
+- `%USERPROFILE%\wispr-ptbr\config.json`
+- `%USERPROFILE%\wispr-ptbr\corrections.json`
+- `%USERPROFILE%\wispr-ptbr\history.sqlite3`
+- `%USERPROFILE%\wispr-ptbr\logs\wispr.log`
+
+Esses arquivos não são enviados para o GitHub.
+
+## Instalação manual para desenvolvimento
+
+Requisitos:
+
+- Windows 10 ou 11.
+- Python 3.11.
+- Git.
+- Microfone configurado no Windows.
+
+Comandos:
 
 ```powershell
 git clone https://github.com/Kempao/wispr-ptbr.git
@@ -45,230 +157,62 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 .\.venv\Scripts\Activate.ps1
 ```
 
-## Como usar
+## Build do executável
 
-- Abra qualquer lugar onde dê para digitar texto.
-- Segure `Ctrl+Win`.
-- Fale.
-- Solte `Ctrl+Win`.
-- Aguarde o texto ser colado.
-
-Durante a gravação, aparece uma pílula discreta acima da barra de tarefas com ondas do microfone.
-
-## Rodar em background
-
-Depois da instalação, para iniciar de novo:
+Com a venv ativa:
 
 ```powershell
-cd wispr-ptbr
-.\.venv\Scripts\Activate.ps1
-python .\wispr_hotkey.py
-```
-
-Para abrir o painel:
-
-```powershell
-python .\wispr_hotkey.py --app-gui
-```
-
-Para abrir o histórico:
-
-```powershell
-python .\wispr_hotkey.py --history-gui
-```
-
-Para abrir o dicionário/correções:
-
-```powershell
-python .\wispr_hotkey.py --corrections-gui
-```
-
-Para listar microfones:
-
-```powershell
-python .\wispr_hotkey.py --list-devices
-```
-
-Para testar dependências e carregar o modelo:
-
-```powershell
-python .\wispr_hotkey.py --self-test --load-model
-```
-
-## Escolher o modelo
-
-Edite `config.json` e troque o valor de `model`.
-
-Padrão recomendado:
-
-```json
-"model": "small"
-```
-
-Modelos aceitos pelo `faster-whisper` nesta versão:
-
-- `tiny`: mais rápido, menor qualidade.
-- `base`: rápido, qualidade básica.
-- `small`: recomendação padrão para PT-BR em CPU; bom equilíbrio.
-- `medium`: melhor qualidade que `small`, mas mais lento e pesado.
-- `large-v1`: modelo grande antigo.
-- `large-v2`: modelo grande v2.
-- `large-v3`: qualidade alta, pesado; melhor com GPU ou CPU forte.
-- `large`: alias para `large-v3`.
-- `large-v3-turbo`: mais rápido que `large-v3`, ainda pesado.
-- `turbo`: alias para `large-v3-turbo`.
-- `distil-large-v2`: modelo destilado, mais rápido que large completo.
-- `distil-large-v3`: modelo destilado baseado no large-v3.
-- `distil-large-v3.5`: modelo destilado mais novo disponível no pacote.
-
-Também existem modelos `.en`, como `tiny.en`, `base.en`, `small.en`, `medium.en`, mas eles são focados em inglês e não são recomendados para PT-BR.
-
-Depois de trocar o modelo:
-
-```powershell
-python .\wispr_hotkey.py --self-test --load-model
-python .\wispr_hotkey.py
-```
-
-## Ajustes úteis no config.json
-
-Modelo:
-
-```json
-"model": "small"
-```
-
-CPU threads:
-
-```json
-"cpu_threads": 8
-```
-
-Idioma PT-BR:
-
-```json
-"language": "pt"
-```
-
-Forçar transcrição, não tradução:
-
-```json
-"task": "transcribe"
-```
-
-Hotkey:
-
-```json
-"hotkeys": ["ctrl+windows"]
-```
-
-Hook nativo para bloquear Start/Search durante o atalho:
-
-```json
-"hotkey_mode": "native_hook"
-```
-
-VAD para cortar silêncio:
-
-```json
-"vad_filter": true
-```
-
-Se a transcrição repetir palavras tipo `oi, oi, oi`, mantenha:
-
-```json
-"repetition_penalty": 1.12,
-"no_repeat_ngram_size": 3,
-"collapse_repeated_words": true
-```
-
-## Dicionário e correções
-
-Arquivo:
-
-```text
-corrections.json
-```
-
-Exemplo de vocabulário:
-
-```json
-"vocabulary": [
-  "Windows",
-  "Ctrl+Win",
-  "OpenAI",
-  "Whisper",
-  "ChatGPT",
-  "AM Engenharia"
-]
-```
-
-Exemplo de substituição:
-
-```json
-"replacements": [
-  {
-    "from": "Indos",
-    "to": "Windows"
-  }
-]
-```
-
-As correções são usadas em duas etapas:
-
-- Entram no prompt inicial do Whisper.
-- São aplicadas depois da transcrição.
-
-## Criar executável opcional
-
-Se quiser gerar um `.exe` local:
-
-```powershell
-cd wispr-ptbr
-.\.venv\Scripts\Activate.ps1
-python -m PyInstaller WisprPTBR.spec --noconfirm
+python -m PyInstaller .\WisprPTBR.spec --noconfirm
 .\dist\WisprPTBR\WisprPTBR.exe --self-test --load-model
 ```
 
-Depois, para criar atalhos para o `.exe`:
+Para gerar o ZIP de release:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\create_shortcuts.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version dev
 ```
 
-## Onde ficam os dados
+O ZIP sai em:
 
-Por padrão, na pasta do projeto:
+```text
+release\WisprPTBR.zip
+```
 
-- `config.json`: configuração local.
-- `corrections.json`: vocabulário e substituições.
-- `history.sqlite3`: histórico local.
-- `logs/wispr.log`: logs.
-- `recordings/`: só é usado se `keep_recordings` estiver `true`.
+## Testes
 
-Esses arquivos são ignorados pelo Git.
+```powershell
+python -m pytest -q
+```
 
 ## Troubleshooting
 
-Se `Ctrl+Win` abrir o menu Iniciar ou Windows Search:
+Se `Ctrl+Win` abrir Start/Search:
 
-- Reinicie o Wispr.
-- Se estiver ditando em app aberto como Administrador, rode o Wispr como Administrador também.
+- reinicie o Wispr;
+- se estiver ditando em app elevado, rode o Wispr como Administrador;
+- confira nos logs se aparece `Hook nativo Ctrl+Win instalado`.
+
+Se a transcrição estiver lenta:
+
+- use `model: "base"` ou `model: "tiny"`;
+- mantenha `beam_size: 1`;
+- mantenha `pause_chunking_enabled: true`;
+- feche apps pesados durante ditados longos.
 
 Se a transcrição estiver ruim:
 
-- Confira o microfone padrão do Windows.
-- Teste com microfone externo.
-- Rode `python .\wispr_hotkey.py --list-devices` e selecione o dispositivo correto em `input_device`.
-- Tente `medium` se o PC aguentar.
+- confira o microfone padrão do Windows;
+- use um microfone externo;
+- abra `Dicionário` e adicione termos recorrentes;
+- teste `model: "small"` se aceitar mais latência.
 
 Se a primeira execução demorar:
 
-- É normal: o modelo é baixado na primeira vez.
-- Depois disso, fica no cache local do HuggingFace.
+- é normal: o modelo é baixado na primeira vez;
+- depois fica no cache local do HuggingFace.
 
 ## Privacidade
 
-- O app transcreve localmente.
-- Histórico e dicionário ficam no computador.
-- Este repo não inclui seu histórico, logs, gravações nem `config.json` pessoal.
+- A transcrição roda localmente.
+- Histórico, correções e logs ficam no PC.
+- O release não inclui histórico, logs, gravações ou configuração pessoal.

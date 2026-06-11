@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import wave
+from concurrent.futures import Future, ThreadPoolExecutor
+
 
 from app_windows import run_corrections_gui, run_dashboard_gui, run_history_gui
 from corrections_store import CorrectionStore
@@ -42,14 +44,14 @@ ERROR_ALREADY_EXISTS = 183
 
 def load_config(path: Path) -> dict:
     defaults = {
-        "model": "small",
+        "model": "base",
         "backend": "faster-whisper",
         "compute_type": "int8",
         "cpu_threads": 8,
         "beam_size": 1,
         "language": "pt",
         "task": "transcribe",
-        "initial_prompt": "Transcrição natural em português brasileiro. Use pontuação clara. Preserve termos técnicos, nomes de produtos, atalhos de teclado, comandos e expressões em inglês quando forem falados. Prefira grafias como Windows, Ctrl+Win, Windows Search, OpenAI, Whisper, ChatGPT e AM Engenharia quando fizerem sentido.",
+        "initial_prompt": "Transcrição natural em português brasileiro. Use pontuação clara. Preserve termos técnicos, nomes de produtos, atalhos de teclado, comandos e expressões em inglês quando forem falados. Prefira grafias cadastradas no dicionário quando fizerem sentido.",
         "hotkeys": ["ctrl+windows"],
         "hotkey_mode": "native_hook",
         "suppress_hotkey": True,
@@ -98,7 +100,12 @@ def load_config(path: Path) -> dict:
         "repetition_collapse_keep": 1,
         "no_speech_threshold": 0.6,
         "logprob_threshold": -1.0,
-        "compression_ratio_threshold": 2.4
+        "compression_ratio_threshold": 2.4,
+        "pause_chunking_enabled": True,
+        "pause_chunk_silence_seconds": 0.85,
+        "pause_chunk_silence_rms": 0.008,
+        "pause_chunk_min_seconds": 3.0,
+        "pause_chunk_max_seconds": 18.0,
     }
     if path.exists():
         with path.open("r", encoding="utf-8-sig") as f:
@@ -169,17 +176,24 @@ def beep(config: dict, kind: str) -> None:
 
 
 class AudioRecorder:
-    def __init__(self, config: dict, logger: logging.Logger, level_callback=None):
+    def __init__(self, config: dict, logger: logging.Logger, level_callback=None, segment_callback=None):
         self.config = config
         self.logger = logger
         self.level_callback = level_callback
+        self.segment_callback = segment_callback
         self.stream = None
         self.frames = []
+        self.segment_frames = []
         self.sample_rate = None
         self.channels = None
         self.started_at = None
         self.lock = threading.Lock()
         self._last_level_at = 0.0
+        self._segment_started_at = None
+        self._last_voice_at = None
+        self._segment_has_voice = False
+        self._segment_index = 0
+        self._segment_save_threads = []
 
     def _default_input_info(self):
         import sounddevice as sd
@@ -188,6 +202,93 @@ class AudioRecorder:
             return sd.query_devices(kind="input")
         return sd.query_devices(device, kind="input")
 
+    def _chunking_enabled(self) -> bool:
+        return bool(self.config.get("pause_chunking_enabled", False)) and self.segment_callback is not None
+
+    def _segment_duration(self, chunks: list) -> float:
+        if not chunks:
+            return 0.0
+        total_samples = sum(int(getattr(chunk, "shape", [len(chunk)])[0]) for chunk in chunks)
+        return total_samples / float(self.sample_rate or 48000)
+
+    def _save_chunks_to_wav(self, chunks: list, *, prefix: str) -> tuple[Path | None, float]:
+        import numpy as np
+        if not chunks:
+            return None, 0.0
+        audio = np.concatenate(chunks).astype("float32", copy=False)
+        if audio.size == 0:
+            return None, 0.0
+        duration = audio.shape[0] / float(self.sample_rate or 48000)
+        recordings_dir = Path(self.config["recordings_dir"])
+        recordings_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        wav_path = recordings_dir / f"{prefix}-{stamp}-{int(time.time() * 1000) % 100000:05d}.wav"
+        audio = np.clip(audio, -1.0, 1.0)
+        pcm = (audio * 32767.0).astype("<i2")
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(self.sample_rate or 48000))
+            wf.writeframes(pcm.tobytes())
+        return wav_path, duration
+
+    def _reset_segment_locked(self, now: float) -> None:
+        self.segment_frames = []
+        self._segment_started_at = now
+        self._last_voice_at = None
+        self._segment_has_voice = False
+
+    def _take_segment_locked(self, *, final: bool, reason: str, now: float) -> tuple[list, int, str] | None:
+        if not self._chunking_enabled() or not self.segment_frames:
+            return None
+        chunks = list(self.segment_frames)
+        duration = self._segment_duration(chunks)
+        min_seconds = float(self.config.get("pause_chunk_min_seconds", 3.0) or 3.0)
+        if not final and duration < min_seconds:
+            return None
+        if final and not self._segment_has_voice and duration < min_seconds:
+            self._reset_segment_locked(now)
+            return None
+        self._segment_index += 1
+        index = self._segment_index
+        self._reset_segment_locked(now)
+        return chunks, index, reason
+
+    def _emit_segment(self, chunks: list, index: int, reason: str, *, final: bool, block: bool = False) -> None:
+        def save_and_callback() -> None:
+            try:
+                audio_path, duration = self._save_chunks_to_wav(chunks, prefix=f"wispr-seg{index:03d}")
+                if audio_path and duration > 0 and self.segment_callback:
+                    self.logger.info(
+                        "Segmento pronto para transcrição: index=%s duration=%.2fs reason=%s final=%s path=%s",
+                        index,
+                        duration,
+                        reason,
+                        final,
+                        audio_path,
+                    )
+                    self.segment_callback(audio_path, duration, index, final, reason)
+            except Exception as exc:
+                self.logger.exception("Falha ao salvar segmento de áudio: %s", exc)
+
+        if block:
+            save_and_callback()
+        else:
+            thread = threading.Thread(target=save_and_callback, name=f"wispr-segment-save-{index}", daemon=True)
+            with self.lock:
+                self._segment_save_threads.append(thread)
+            thread.start()
+
+    def wait_for_segment_saves(self) -> None:
+        with self.lock:
+            threads = list(self._segment_save_threads)
+            self._segment_save_threads = []
+        for thread in threads:
+            try:
+                thread.join(timeout=5.0)
+            except RuntimeError:
+                pass
+
     def _callback(self, indata, frames, time_info, status):
         import numpy as np
         if status:
@@ -195,17 +296,37 @@ class AudioRecorder:
         data = np.asarray(indata, dtype="float32")
         if data.ndim == 2:
             data = data.mean(axis=1)
+        data_copy = data.copy()
+        now = time.time()
+        rms = float(np.sqrt(np.mean(np.square(data_copy)))) if data_copy.size else 0.0
+        segment_to_emit = None
         with self.lock:
-            self.frames.append(data.copy())
-        if self.level_callback:
-            now = time.time()
-            if now - self._last_level_at >= 0.05:
-                self._last_level_at = now
-                try:
-                    rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
-                    self.level_callback(min(1.0, max(0.0, rms * 18.0)))
-                except Exception:
-                    pass
+            self.frames.append(data_copy)
+            if self._chunking_enabled():
+                if self._segment_started_at is None:
+                    self._reset_segment_locked(now)
+                self.segment_frames.append(data_copy)
+                silence_threshold = float(self.config.get("pause_chunk_silence_rms", 0.008) or 0.008)
+                silence_seconds = float(self.config.get("pause_chunk_silence_seconds", 0.85) or 0.85)
+                max_seconds = float(self.config.get("pause_chunk_max_seconds", 18.0) or 18.0)
+                if rms >= silence_threshold:
+                    self._last_voice_at = now
+                    self._segment_has_voice = True
+                elapsed = self._segment_duration(self.segment_frames)
+                silence_elapsed = now - (self._last_voice_at or now)
+                if self._segment_has_voice and elapsed >= max_seconds:
+                    segment_to_emit = self._take_segment_locked(final=False, reason="max_chunk_seconds", now=now)
+                elif self._segment_has_voice and silence_elapsed >= silence_seconds:
+                    segment_to_emit = self._take_segment_locked(final=False, reason="pause_detected", now=now)
+        if segment_to_emit:
+            chunks, index, reason = segment_to_emit
+            self._emit_segment(chunks, index, reason, final=False, block=False)
+        if self.level_callback and now - self._last_level_at >= 0.05:
+            self._last_level_at = now
+            try:
+                self.level_callback(min(1.0, max(0.0, rms * 18.0)))
+            except Exception:
+                pass
 
     def start(self) -> None:
         import sounddevice as sd
@@ -225,6 +346,8 @@ class AudioRecorder:
         last_error = None
         with self.lock:
             self.frames = []
+            self._reset_segment_locked(time.time())
+            self._segment_index = 0
         for channels in channels_to_try:
             try:
                 self.stream = sd.InputStream(
@@ -240,6 +363,8 @@ class AudioRecorder:
                 self.sample_rate = sample_rate
                 self.channels = channels
                 self.started_at = time.time()
+                with self.lock:
+                    self._reset_segment_locked(self.started_at)
                 self.logger.info("Gravação iniciada: sample_rate=%s channels=%s device=%s", sample_rate, channels, device)
                 return
             except Exception as exc:
@@ -253,7 +378,6 @@ class AudioRecorder:
         raise RuntimeError(f"Não consegui abrir o microfone: {last_error}")
 
     def stop_and_save(self) -> tuple[Path | None, float]:
-        import numpy as np
         if not self.stream:
             return None, 0.0
         try:
@@ -262,27 +386,26 @@ class AudioRecorder:
         finally:
             self.stream = None
         duration = time.time() - (self.started_at or time.time())
+        final_segment = None
         with self.lock:
             chunks = list(self.frames)
             self.frames = []
-        if not chunks:
+            if self._chunking_enabled():
+                final_segment = self._take_segment_locked(final=True, reason="hotkey_released", now=time.time())
+        if final_segment:
+            seg_chunks, index, reason = final_segment
+            self._emit_segment(seg_chunks, index, reason, final=True, block=True)
+            self.wait_for_segment_saves()
+            self.logger.info("Gravação segmentada finalizada: %.2fs", duration)
             return None, duration
-        audio = np.concatenate(chunks).astype("float32", copy=False)
-        if audio.size == 0:
+        if self._chunking_enabled():
+            self.wait_for_segment_saves()
+            self.logger.info("Gravação segmentada finalizada sem fala útil: %.2fs", duration)
             return None, duration
-        recordings_dir = Path(self.config["recordings_dir"])
-        recordings_dir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        wav_path = recordings_dir / f"wispr-{stamp}.wav"
-        audio = np.clip(audio, -1.0, 1.0)
-        pcm = (audio * 32767.0).astype("<i2")
-        with wave.open(str(wav_path), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(int(self.sample_rate or 48000))
-            wf.writeframes(pcm.tobytes())
-        self.logger.info("Gravação salva: %s (%.2fs)", wav_path, duration)
-        return wav_path, duration
+        audio_path, saved_duration = self._save_chunks_to_wav(chunks, prefix="wispr")
+        if audio_path:
+            self.logger.info("Gravação salva: %s (%.2fs)", audio_path, duration)
+        return audio_path, duration or saved_duration
 
 
 class WhisperEngine:
@@ -486,6 +609,82 @@ def save_transcription_history(
         logger.info("Transcrição salva no histórico: id=%s", row_id)
     except Exception as exc:
         logger.exception("Não consegui salvar histórico de transcrição: %s", exc)
+
+
+class ChunkedTranscriptionSession:
+    """Serializa transcrição de segmentos enquanto a gravação continua."""
+
+    def __init__(self, *, config: dict, logger: logging.Logger, engine: WhisperEngine):
+        self.config = config
+        self.logger = logger
+        self.engine = engine
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wispr-chunk-transcribe")
+        self.lock = threading.Lock()
+        self.items: list[dict] = []
+        self.closed = False
+
+    def enqueue(self, audio_path: Path, duration: float, index: int, final: bool, reason: str) -> None:
+        with self.lock:
+            if self.closed:
+                try:
+                    audio_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return
+            future = self.executor.submit(self._transcribe_one, audio_path, duration, index, final, reason)
+            self.items.append({"index": index, "duration": duration, "path": audio_path, "future": future})
+
+    def _transcribe_one(self, audio_path: Path, duration: float, index: int, final: bool, reason: str) -> str:
+        started_at = time.perf_counter()
+        try:
+            self.logger.info("Transcrevendo segmento %s: %.2fs reason=%s final=%s", index, duration, reason, final)
+            text = self.engine.transcribe(audio_path)
+            self.logger.info(
+                "Segmento %s transcrito em %.2fs | chars=%s | audio=%.2fs",
+                index,
+                time.perf_counter() - started_at,
+                len(text or ""),
+                duration,
+            )
+            return text or ""
+        finally:
+            if audio_path and not self.config.get("keep_recordings", False):
+                try:
+                    audio_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def has_segments(self) -> bool:
+        with self.lock:
+            return bool(self.items)
+
+    def finish_text(self) -> str:
+        with self.lock:
+            self.closed = True
+            items = sorted(list(self.items), key=lambda item: item["index"])
+        parts = []
+        for item in items:
+            future: Future = item["future"]
+            try:
+                text = future.result()
+            except Exception as exc:
+                self.logger.exception("Falha ao transcrever segmento %s: %s", item.get("index"), exc)
+                continue
+            if text:
+                parts.append(text.strip())
+        self.executor.shutdown(wait=True, cancel_futures=False)
+        text = " ".join(part for part in parts if part).strip()
+        return normalize_text(text, {**self.config, "paste_suffix": ""})
+
+    def shutdown(self) -> None:
+        with self.lock:
+            self.closed = True
+            items = list(self.items)
+        for item in items:
+            future = item.get("future")
+            if future and not future.done():
+                future.cancel()
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 def paste_text(text: str, config: dict, logger: logging.Logger) -> None:
@@ -852,8 +1051,21 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
 
     overlay = StatusOverlay(config, logger)
     overlay.start()
-    recorder = AudioRecorder(config, logger, level_callback=overlay.set_level)
     engine = WhisperEngine(config, logger)
+    chunk_session: ChunkedTranscriptionSession | None = None
+
+    def on_audio_segment(audio_path: Path, duration: float, index: int, final: bool, reason: str) -> None:
+        nonlocal chunk_session
+        session = chunk_session
+        if not session:
+            try:
+                audio_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return
+        session.enqueue(audio_path, duration, index, final, reason)
+
+    recorder = AudioRecorder(config, logger, level_callback=overlay.set_level, segment_callback=on_audio_segment)
     state_lock = threading.Lock()
     state = {
         "recording": False,
@@ -933,7 +1145,61 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
                     pass
             set_state(transcribing=False)
 
+    def transcribe_chunked_worker(session: ChunkedTranscriptionSession, duration: float):
+        try:
+            if duration < float(config.get("min_record_seconds", 0.35)):
+                logger.info("Gravação segmentada ignorada: duração %.2fs", duration)
+                session.shutdown()
+                overlay.show("cancel", auto_hide_seconds=1.2)
+                beep(config, "cancel")
+                return
+            logger.info("Aguardando segmentos transcritos: total_audio=%.2fs", duration)
+            overlay.show("transcribing", "Transcrevendo", "finalizando pedaços")
+            started_at = time.perf_counter()
+            text = session.finish_text()
+            logger.info(
+                "Transcrição segmentada concluída em %.2fs | backend=%s model=%s audio=%.2fs",
+                time.perf_counter() - started_at,
+                engine.backend,
+                config.get("model"),
+                duration,
+            )
+            if text:
+                pasted = False
+                try:
+                    paste_text(text, config, logger)
+                    pasted = bool(config.get("paste", True))
+                except Exception as exc:
+                    logger.exception("Transcrição segmentada OK, mas falhou ao colar: %s", exc)
+                    overlay.show("error", "Falhou ao colar", "texto salvo no histórico", auto_hide_seconds=2.0)
+                    beep(config, "error")
+                save_transcription_history(
+                    config=config,
+                    logger=logger,
+                    text=text,
+                    duration=duration,
+                    audio_path=None,
+                    pasted=pasted,
+                )
+                notify_tray(tray_icon, "Transcrição concluída", text, config, logger)
+                if pasted:
+                    overlay.show("done", auto_hide_seconds=1.3)
+                    beep(config, "done")
+                else:
+                    overlay.show("saved", auto_hide_seconds=1.8)
+            else:
+                logger.info("Segmentos retornaram texto vazio/no speech.")
+                overlay.show("cancel", auto_hide_seconds=1.4)
+                beep(config, "cancel")
+        except Exception as exc:
+            logger.exception("Erro na transcrição segmentada: %s", exc)
+            overlay.show("error", auto_hide_seconds=2.2)
+            beep(config, "error")
+        finally:
+            set_state(transcribing=False)
+
     def stop_recording(reason: str):
+        nonlocal chunk_session
         with state_lock:
             if not state["recording"]:
                 return
@@ -947,13 +1213,24 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
             audio_path, duration = recorder.stop_and_save()
         except Exception as exc:
             logger.exception("Erro ao parar/salvar áudio: %s", exc)
+            if chunk_session:
+                chunk_session.shutdown()
+                chunk_session = None
             set_state(transcribing=False)
             overlay.show("error", "Erro ao salvar áudio", "verifique os logs", auto_hide_seconds=2.0)
             beep(config, "error")
             return
-        threading.Thread(target=transcribe_worker, args=(audio_path, duration), daemon=True).start()
+        session = chunk_session
+        chunk_session = None
+        if session and session.has_segments():
+            threading.Thread(target=transcribe_chunked_worker, args=(session, duration), daemon=True).start()
+        else:
+            if session:
+                session.shutdown()
+            threading.Thread(target=transcribe_worker, args=(audio_path, duration), daemon=True).start()
 
     def start_recording(reason: str):
+        nonlocal chunk_session
         with state_lock:
             if state["recording"] or state["transcribing"] or state["start_in_progress"]:
                 logger.info(
@@ -966,6 +1243,17 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
             state["start_in_progress"] = True
         overlay.show("opening")
         try:
+            if config.get("pause_chunking_enabled", True):
+                chunk_session = ChunkedTranscriptionSession(config=config, logger=logger, engine=engine)
+                logger.info(
+                    "Transcrição por pausas ativada: silence=%.2fs rms=%.4f min=%.2fs max=%.2fs",
+                    float(config.get("pause_chunk_silence_seconds", 0.85) or 0.85),
+                    float(config.get("pause_chunk_silence_rms", 0.008) or 0.008),
+                    float(config.get("pause_chunk_min_seconds", 3.0) or 3.0),
+                    float(config.get("pause_chunk_max_seconds", 18.0) or 18.0),
+                )
+            else:
+                chunk_session = None
             recorder.start()
             with state_lock:
                 state["recording"] = True
@@ -979,6 +1267,9 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
                 stop_queue.put("hotkey released during startup")
         except Exception as exc:
             logger.exception("Erro ao iniciar gravação: %s", exc)
+            if chunk_session:
+                chunk_session.shutdown()
+                chunk_session = None
             set_state(recording=False, start_in_progress=False, combo_started=False)
             overlay.show("error", "Erro ao abrir microfone", "verifique os logs", auto_hide_seconds=2.2)
             beep(config, "error")

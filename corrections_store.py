@@ -16,7 +16,6 @@ DEFAULT_VOCABULARY = [
     "Wispr",
     "ChatGPT",
     "PT-BR",
-    "AM Engenharia",
 ]
 
 DEFAULT_REPLACEMENTS = [
