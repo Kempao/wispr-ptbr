@@ -57,8 +57,11 @@
   "logprob_threshold": -1.0,
   "compression_ratio_threshold": 2.4,
   "pause_chunking_enabled": true,
-  "pause_chunk_silence_seconds": 0.85,
+  "pause_chunk_silence_seconds": 1.0,
   "pause_chunk_silence_rms": 0.008,
   "pause_chunk_min_seconds": 3.0,
-  "pause_chunk_max_seconds": 18.0
+  "pause_chunk_max_seconds": 22.0,
+  "pause_chunk_group_segments": 2,
+  "pause_chunk_group_min_seconds": 4.5,
+  "pause_chunk_context_words": 18
 }

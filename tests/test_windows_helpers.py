@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 import windows_helpers
 
 
@@ -30,7 +32,7 @@ def test_run_hidden_delegates_with_no_window_kwargs(monkeypatch):
 
 
 def test_install_whisper_ffmpeg_no_window_patch_rebinds_direct_run_import():
-    import whisper.audio as whisper_audio
+    whisper_audio = pytest.importorskip("whisper.audio")
 
     original_run = getattr(whisper_audio.run, "_wispr_original_run", whisper_audio.run)
     had_patch = getattr(whisper_audio, "_wispr_no_window_patch", False)

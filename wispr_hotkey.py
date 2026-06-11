@@ -102,10 +102,13 @@ def load_config(path: Path) -> dict:
         "logprob_threshold": -1.0,
         "compression_ratio_threshold": 2.4,
         "pause_chunking_enabled": True,
-        "pause_chunk_silence_seconds": 0.85,
+        "pause_chunk_silence_seconds": 1.0,
         "pause_chunk_silence_rms": 0.008,
         "pause_chunk_min_seconds": 3.0,
-        "pause_chunk_max_seconds": 18.0,
+        "pause_chunk_max_seconds": 22.0,
+        "pause_chunk_group_segments": 2,
+        "pause_chunk_group_min_seconds": 4.5,
+        "pause_chunk_context_words": 18,
     }
     if path.exists():
         with path.open("r", encoding="utf-8-sig") as f:
@@ -427,12 +430,19 @@ class WhisperEngine:
         except Exception:
             return "cpu"
 
-    def _prompt(self) -> tuple[CorrectionStore, str | None]:
+    def _prompt(self, context_text: str | None = None) -> tuple[CorrectionStore, str | None]:
         correction_store = get_correction_store(self.config)
         prompt_parts = [self.config.get("initial_prompt") or ""]
         prompt_addendum = correction_store.prompt_addendum()
         if prompt_addendum:
             prompt_parts.append(prompt_addendum)
+        clean_context = " ".join(str(context_text or "").split())
+        if clean_context:
+            prompt_parts.append(
+                "Contexto imediatamente anterior, apenas para manter concordância e sentido; não repita esse texto: "
+                + clean_context
+                + "."
+            )
         prompt = " ".join(part for part in prompt_parts if part).strip() or None
         return correction_store, prompt
 
@@ -483,9 +493,9 @@ class WhisperEngine:
             self.logger.info("openai-whisper carregado.")
             return self.model
 
-    def transcribe(self, audio_path: Path) -> str:
+    def transcribe(self, audio_path: Path, context_text: str | None = None) -> str:
         model = self.load()
-        correction_store, prompt = self._prompt()
+        correction_store, prompt = self._prompt(context_text=context_text)
         language = self.config.get("language") or None
         task = self.config.get("task") or "transcribe"
         temperature = self.config.get("temperature", 0)
@@ -612,7 +622,12 @@ def save_transcription_history(
 
 
 class ChunkedTranscriptionSession:
-    """Serializa transcrição de segmentos enquanto a gravação continua."""
+    """Serializa transcrição de segmentos enquanto a gravação continua.
+
+    Pausas do microfone ainda viram cortes de áudio, mas os cortes curtos são
+    agrupados antes de chamar o Whisper. Isso preserva mais contexto sem voltar
+    para o modo lento de transcrever a fala inteira só no final.
+    """
 
     def __init__(self, *, config: dict, logger: logging.Logger, engine: WhisperEngine):
         self.config = config
@@ -621,7 +636,53 @@ class ChunkedTranscriptionSession:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wispr-chunk-transcribe")
         self.lock = threading.Lock()
         self.items: list[dict] = []
+        self.pending_segments: list[dict] = []
+        self.completed_parts: list[str] = []
         self.closed = False
+        self._group_index = 0
+
+    def _group_segments_target(self) -> int:
+        return max(1, int(self.config.get("pause_chunk_group_segments") or 1))
+
+    def _group_min_seconds(self) -> float:
+        return max(0.0, float(self.config.get("pause_chunk_group_min_seconds") or 0.0))
+
+    def _pending_duration_locked(self) -> float:
+        return sum(float(item.get("duration") or 0.0) for item in self.pending_segments)
+
+    def _should_flush_pending_locked(self, *, final: bool, reason: str) -> bool:
+        if not self.pending_segments:
+            return False
+        if final or reason == "max_chunk_seconds":
+            return True
+        if len(self.pending_segments) >= self._group_segments_target():
+            return True
+        min_seconds = self._group_min_seconds()
+        if min_seconds > 0 and self._pending_duration_locked() >= min_seconds:
+            return True
+        return self._group_segments_target() <= 1 and min_seconds <= 0
+
+    def _flush_pending_locked(self, *, final: bool, reason: str) -> None:
+        if not self.pending_segments:
+            return
+        segments = sorted(list(self.pending_segments), key=lambda item: item["index"])
+        self.pending_segments = []
+        self._group_index += 1
+        group_index = self._group_index
+        duration = sum(float(item.get("duration") or 0.0) for item in segments)
+        start_index = segments[0]["index"]
+        end_index = segments[-1]["index"]
+        future = self.executor.submit(self._transcribe_group, segments, group_index, final, reason)
+        self.items.append(
+            {
+                "index": start_index,
+                "group_index": group_index,
+                "duration": duration,
+                "start_index": start_index,
+                "end_index": end_index,
+                "future": future,
+            }
+        )
 
     def enqueue(self, audio_path: Path, duration: float, index: int, final: bool, reason: str) -> None:
         with self.lock:
@@ -631,36 +692,95 @@ class ChunkedTranscriptionSession:
                 except Exception:
                     pass
                 return
-            future = self.executor.submit(self._transcribe_one, audio_path, duration, index, final, reason)
-            self.items.append({"index": index, "duration": duration, "path": audio_path, "future": future})
+            self.pending_segments.append(
+                {"index": index, "duration": duration, "path": audio_path, "final": final, "reason": reason}
+            )
+            if self._should_flush_pending_locked(final=final, reason=reason):
+                self._flush_pending_locked(final=final, reason=reason)
 
-    def _transcribe_one(self, audio_path: Path, duration: float, index: int, final: bool, reason: str) -> str:
+    def _context_text_locked(self) -> str | None:
+        limit = int(self.config.get("pause_chunk_context_words") or 0)
+        if limit <= 0 or not self.completed_parts:
+            return None
+        words = " ".join(part for part in self.completed_parts if part).split()
+        if not words:
+            return None
+        return " ".join(words[-limit:])
+
+    def _merge_group_audio(self, segments: list[dict], group_index: int) -> tuple[Path, bool]:
+        if len(segments) == 1:
+            return Path(segments[0]["path"]), False
+        first_path = Path(segments[0]["path"])
+        output_path = first_path.parent / f"wispr-group{group_index:03d}-{int(time.time() * 1000) % 100000:05d}.wav"
+        with wave.open(str(first_path), "rb") as first_wav:
+            params = first_wav.getparams()
+        with wave.open(str(output_path), "wb") as out_wav:
+            out_wav.setparams(params)
+            for segment in segments:
+                path = Path(segment["path"])
+                with wave.open(str(path), "rb") as in_wav:
+                    if in_wav.getparams()[:3] != params[:3]:
+                        raise ValueError("Segmentos de áudio incompatíveis para agrupamento")
+                    out_wav.writeframes(in_wav.readframes(in_wav.getnframes()))
+        return output_path, True
+
+    def _cleanup_group_audio(self, segments: list[dict], merged_path: Path, merged_created: bool) -> None:
+        if self.config.get("keep_recordings", False):
+            return
+        paths = [Path(item["path"]) for item in segments]
+        if merged_created:
+            paths.append(merged_path)
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _transcribe_group(self, segments: list[dict], group_index: int, final: bool, reason: str) -> str:
+        duration = sum(float(item.get("duration") or 0.0) for item in segments)
         started_at = time.perf_counter()
+        merged_path: Path | None = None
+        merged_created = False
         try:
-            self.logger.info("Transcrevendo segmento %s: %.2fs reason=%s final=%s", index, duration, reason, final)
-            text = self.engine.transcribe(audio_path)
+            merged_path, merged_created = self._merge_group_audio(segments, group_index)
+            with self.lock:
+                context_text = self._context_text_locked()
             self.logger.info(
-                "Segmento %s transcrito em %.2fs | chars=%s | audio=%.2fs",
-                index,
+                "Transcrevendo grupo %s: segmentos=%s audio=%.2fs reason=%s final=%s context_words=%s path=%s",
+                group_index,
+                len(segments),
+                duration,
+                reason,
+                final,
+                len((context_text or "").split()),
+                merged_path,
+            )
+            text = self.engine.transcribe(merged_path, context_text=context_text)
+            text = text or ""
+            with self.lock:
+                if text:
+                    self.completed_parts.append(text.strip())
+            self.logger.info(
+                "Grupo %s transcrito em %.2fs | chars=%s | audio=%.2fs",
+                group_index,
                 time.perf_counter() - started_at,
-                len(text or ""),
+                len(text),
                 duration,
             )
-            return text or ""
+            return text
         finally:
-            if audio_path and not self.config.get("keep_recordings", False):
-                try:
-                    audio_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            if merged_path is not None:
+                self._cleanup_group_audio(segments, merged_path, merged_created)
 
     def has_segments(self) -> bool:
         with self.lock:
-            return bool(self.items)
+            return bool(self.items or self.pending_segments)
 
     def finish_text(self) -> str:
         with self.lock:
             self.closed = True
+            if self.pending_segments:
+                self._flush_pending_locked(final=True, reason="finish")
             items = sorted(list(self.items), key=lambda item: item["index"])
         parts = []
         for item in items:
@@ -668,7 +788,7 @@ class ChunkedTranscriptionSession:
             try:
                 text = future.result()
             except Exception as exc:
-                self.logger.exception("Falha ao transcrever segmento %s: %s", item.get("index"), exc)
+                self.logger.exception("Falha ao transcrever grupo %s: %s", item.get("index"), exc)
                 continue
             if text:
                 parts.append(text.strip())
@@ -680,6 +800,13 @@ class ChunkedTranscriptionSession:
         with self.lock:
             self.closed = True
             items = list(self.items)
+            pending_segments = list(self.pending_segments)
+            self.pending_segments = []
+        for segment in pending_segments:
+            try:
+                Path(segment["path"]).unlink(missing_ok=True)
+            except Exception:
+                pass
         for item in items:
             future = item.get("future")
             if future and not future.done():
@@ -794,6 +921,30 @@ def print_history(config: dict, query: str | None = None, limit: int = 50) -> in
         print(f"[{row['id']}] {row['created_at']} | {duration_text} | {pasted}")
         print(row["text"])
         print("")
+    return 0
+
+
+def add_quick_fix(config: dict, expression: str, *, update_latest_history: bool = False) -> int:
+    correction_store = get_correction_store(config)
+    try:
+        source, target = correction_store.add_replacement_expression(expression)
+    except ValueError as exc:
+        print(f"Fix inválido: {exc}")
+        return 2
+    print(f"Fix salvo no dicionário: {source} -> {target}")
+    if update_latest_history:
+        history_store = get_history_store(config)
+        rows = history_store.list(limit=1)
+        if not rows:
+            print("Histórico vazio; só salvei o fix no dicionário.")
+            return 0
+        row = rows[0]
+        corrected_text = correction_store.apply(row.get("text") or "")
+        if corrected_text and corrected_text != row.get("text"):
+            history_store.update_text(int(row["id"]), corrected_text)
+            print(f"Última transcrição atualizada: [{row['id']}] {corrected_text}")
+        else:
+            print("Última transcrição não mudou com esse fix.")
     return 0
 
 
@@ -1246,11 +1397,14 @@ def run_hotkey_app(config: dict, logger: logging.Logger) -> int:
             if config.get("pause_chunking_enabled", True):
                 chunk_session = ChunkedTranscriptionSession(config=config, logger=logger, engine=engine)
                 logger.info(
-                    "Transcrição por pausas ativada: silence=%.2fs rms=%.4f min=%.2fs max=%.2fs",
-                    float(config.get("pause_chunk_silence_seconds", 0.85) or 0.85),
+                    "Transcrição por pausas ativada: silence=%.2fs rms=%.4f min=%.2fs max=%.2fs group_segments=%s group_min=%.2fs context_words=%s",
+                    float(config.get("pause_chunk_silence_seconds", 1.0) or 1.0),
                     float(config.get("pause_chunk_silence_rms", 0.008) or 0.008),
                     float(config.get("pause_chunk_min_seconds", 3.0) or 3.0),
-                    float(config.get("pause_chunk_max_seconds", 18.0) or 18.0),
+                    float(config.get("pause_chunk_max_seconds", 22.0) or 22.0),
+                    int(config.get("pause_chunk_group_segments", 2) or 2),
+                    float(config.get("pause_chunk_group_min_seconds", 4.5) or 4.5),
+                    int(config.get("pause_chunk_context_words", 18) or 18),
                 )
             else:
                 chunk_session = None
@@ -1471,6 +1625,8 @@ def main() -> int:
     parser.add_argument("--history-export", help="Export history to CSV path")
     parser.add_argument("--history-gui", action="store_true", help="Open GUI history viewer")
     parser.add_argument("--corrections-gui", action="store_true", help="Open dictionary/corrections manager")
+    parser.add_argument("--add-fix", help='Add dictionary correction, e.g. "errado > certo"')
+    parser.add_argument("--fix-last", help='Add correction and apply it to the latest history row, e.g. "errado > certo"')
     parser.add_argument("--app-gui", "--dashboard-gui", action="store_true", help="Open the main Wispr PT-BR dashboard")
     parser.add_argument("--status", action="store_true", help="Show background Wispr status")
     parser.add_argument("--stop", action="store_true", help="Stop background Wispr processes")
@@ -1494,6 +1650,10 @@ def main() -> int:
         out_path = get_history_store(config).export_csv(args.history_export, query=args.history_search)
         print(f"Histórico exportado para: {out_path}")
         return 0
+    if args.add_fix:
+        return add_quick_fix(config, args.add_fix, update_latest_history=False)
+    if args.fix_last:
+        return add_quick_fix(config, args.fix_last, update_latest_history=True)
     if args.history_gui:
         return run_history_gui(config)
     if args.corrections_gui:

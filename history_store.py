@@ -134,6 +134,21 @@ class HistoryStore:
             ).fetchall()
         return [self._row_to_dict(row) for row in rows]
 
+    def update_text(self, row_id: int, text: str) -> bool:
+        clean_text = " ".join((text or "").split())
+        if not clean_text:
+            raise ValueError("text is required")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE transcriptions
+                SET text = ?
+                WHERE id = ?
+                """,
+                (clean_text, int(row_id)),
+            )
+            return cursor.rowcount > 0
+
     def export_csv(self, path: str | Path, *, query: str | None = None) -> Path:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -6,7 +6,10 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-$python = Join-Path $repoRoot '.venv\Scripts\python.exe'
+$python = $env:WISPR_BUILD_PYTHON
+if (-not $python) {
+    $python = Join-Path $repoRoot '.venv\Scripts\python.exe'
+}
 if (-not (Test-Path $python)) {
     $python = 'python'
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,90 @@ def default_corrections_data() -> dict[str, Any]:
 
 def _clean_text(value: str) -> str:
     return " ".join(str(value or "").strip().split())
+
+
+def _strip_wrapping_quotes(value: str) -> str:
+    clean = _clean_text(value)
+    quote_pairs = {
+        '"': '"',
+        "'": "'",
+        "“": "”",
+        "‘": "’",
+    }
+    if len(clean) >= 2 and quote_pairs.get(clean[0]) == clean[-1]:
+        return _clean_text(clean[1:-1])
+    return clean
+
+
+def parse_replacement_expression(value: str) -> tuple[str, str]:
+    """Parse quick fixes like 'errado > certo' or 'errado -> certo'."""
+    raw = str(value or "").strip()
+    for delimiter in ("->", "=>", "→", ">"):
+        if delimiter in raw:
+            source, target = raw.split(delimiter, 1)
+            source = _strip_wrapping_quotes(source)
+            target = _strip_wrapping_quotes(target)
+            if source and target:
+                return source, target
+            break
+    raise ValueError('Digite a correção no formato "errado > certo".')
+
+
+def _diff_tokens(text: str) -> list[str]:
+    return re.findall(r"\w+|[^\w\s]", str(text or ""), flags=re.UNICODE)
+
+
+def _tokens_to_text(tokens: list[str]) -> str:
+    text = ""
+    no_space_before = set(",.;:!?%)]}")
+    no_space_after = set("([{/")
+    for token in tokens:
+        if not text:
+            text = token
+        elif token in no_space_before:
+            text += token
+        elif text[-1] in no_space_after:
+            text += token
+        else:
+            text += " " + token
+    return _clean_text(text)
+
+
+def _has_word_token(text: str) -> bool:
+    return bool(re.search(r"\w", str(text or ""), flags=re.UNICODE))
+
+
+def infer_replacement_from_text_edit(original_text: str, corrected_text: str) -> tuple[str, str]:
+    """Infer one dictionary replacement from a full phrase edit.
+
+    This supports the history workflow: duplicate a transcribed phrase, fix one
+    wrong word/short phrase, and persist only that replacement to the dictionary.
+    Ambiguous edits are rejected so we do not accidentally create broad rules.
+    """
+    original = _clean_text(original_text)
+    corrected = _clean_text(corrected_text)
+    if not original or not corrected:
+        raise ValueError("Texto original e texto corrigido são obrigatórios.")
+    if original == corrected:
+        raise ValueError("Altere uma palavra ou digite o fix direto no formato errado > certo.")
+
+    original_tokens = _diff_tokens(original)
+    corrected_tokens = _diff_tokens(corrected)
+    matcher = SequenceMatcher(a=original_tokens, b=corrected_tokens, autojunk=False)
+    changes = [opcode for opcode in matcher.get_opcodes() if opcode[0] != "equal"]
+    if len(changes) != 1:
+        raise ValueError("Edite apenas uma palavra/trecho por vez ou use o formato errado > certo.")
+    tag, i1, i2, j1, j2 = changes[0]
+    if tag not in {"replace", "delete", "insert"}:
+        raise ValueError("Não consegui identificar a correção.")
+    if tag in {"delete", "insert"}:
+        raise ValueError("A correção precisa trocar um termo por outro, sem só inserir/remover texto.")
+
+    source = _tokens_to_text(original_tokens[i1:i2])
+    target = _tokens_to_text(corrected_tokens[j1:j2])
+    if not source or not target or not _has_word_token(source) or not _has_word_token(target):
+        raise ValueError("A correção precisa conter palavras nos dois lados.")
+    return source, target
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -152,6 +237,16 @@ class CorrectionStore:
         items.append({"from": src, "to": dst})
         self.data["replacements"] = items
         self.save()
+
+    def add_replacement_expression(self, expression: str) -> tuple[str, str]:
+        source, target = parse_replacement_expression(expression)
+        self.add_replacement(source, target)
+        return source, target
+
+    def add_replacement_from_text_edit(self, original_text: str, corrected_text: str) -> tuple[str, str]:
+        source, target = infer_replacement_from_text_edit(original_text, corrected_text)
+        self.add_replacement(source, target)
+        return source, target
 
     def remove_replacement(self, source: str) -> None:
         key = _clean_text(source).casefold()

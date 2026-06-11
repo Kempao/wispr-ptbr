@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from corrections_store import CorrectionStore
+from corrections_store import CorrectionStore, infer_replacement_from_text_edit, parse_replacement_expression
 from history_store import HistoryStore
 
 
@@ -419,6 +419,74 @@ def open_main_window(parent, config: dict, *, initial_tab: str = "home"):
                 return
             pyperclip.copy(selected.get("text") or "")
             messagebox.showinfo("Wispr PT-BR", "Texto copiado para o clipboard.", parent=root)
+        def create_fix_from_selected():
+            selected = state.get("selected_history")
+            if not selected:
+                messagebox.showinfo("Wispr PT-BR", "Selecione uma transcrição do histórico primeiro.", parent=root)
+                return
+            original_text = str(selected.get("text") or "").strip()
+            if not original_text:
+                messagebox.showinfo("Wispr PT-BR", "A transcrição selecionada está vazia.", parent=root)
+                return
+            dialog = tk.Toplevel(root)
+            dialog.title("Criar fix do histórico")
+            dialog.geometry("720x520")
+            dialog.configure(bg=CARD_BG)
+            dialog.transient(root)
+            dialog.grab_set()
+            tk.Label(dialog, text="Criar fix", bg=CARD_BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=28, pady=(24, 4))
+            tk.Label(
+                dialog,
+                text="Selecione uma transcrição, corrija uma palavra/trecho ou digite direto errado > certo. O fix entra no dicionário e passa a valer nas próximas transcrições.",
+                bg=CARD_BG,
+                fg=MUTED,
+                wraplength=650,
+                justify="left",
+                font=("Segoe UI", 9),
+            ).pack(anchor="w", padx=28, pady=(0, 14))
+            tk.Label(dialog, text="Transcrição original", bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=28)
+            original_box = tk.Text(dialog, height=4, bg="#f4f1ec", fg=TEXT, relief="solid", bd=1, wrap="word", font=("Segoe UI", 10))
+            original_box.pack(fill="x", padx=28, pady=(4, 12))
+            original_box.insert("1.0", original_text)
+            original_box.configure(state="disabled")
+            tk.Label(dialog, text="Frase corrigida (edite só uma palavra/trecho)", bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=28)
+            corrected_box = tk.Text(dialog, height=4, bg="#fbfaf8", fg=TEXT, relief="solid", bd=1, wrap="word", font=("Segoe UI", 10))
+            corrected_box.pack(fill="x", padx=28, pady=(4, 12))
+            corrected_box.insert("1.0", original_text)
+            quick_var = tk.StringVar()
+            tk.Label(dialog, text='Ou fix rápido: errado > certo  |  exemplo: "lasarentinha" > "lazarentinha"', bg=CARD_BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=28)
+            quick_entry = tk.Entry(dialog, textvariable=quick_var, bg="#fbfaf8", fg=TEXT, relief="solid", bd=1, font=("Segoe UI", 11))
+            quick_entry.pack(fill="x", padx=28, ipady=8, pady=(4, 0))
+            actions = tk.Frame(dialog, bg=CARD_BG)
+            actions.pack(fill="x", padx=28, pady=(24, 0))
+            def save_fix():
+                expression = quick_var.get().strip()
+                corrected_text = " ".join(corrected_box.get("1.0", "end").split())
+                try:
+                    if expression:
+                        source, target = parse_replacement_expression(expression)
+                        correction_store.add_replacement(source, target)
+                        corrected_text = correction_store.apply(original_text)
+                    else:
+                        source, target = infer_replacement_from_text_edit(original_text, corrected_text)
+                        correction_store.add_replacement(source, target)
+                    if selected.get("id") and corrected_text and corrected_text != original_text:
+                        history_store.update_text(int(selected["id"]), corrected_text)
+                    correction_store.data = correction_store._load()
+                except ValueError as exc:
+                    messagebox.showinfo("Wispr PT-BR", str(exc), parent=dialog)
+                    return
+                except Exception as exc:
+                    messagebox.showerror("Wispr PT-BR", f"Não consegui salvar o fix:\n{exc}", parent=dialog)
+                    return
+                dialog.destroy()
+                state["selected_history"] = None
+                render()
+                messagebox.showinfo("Wispr PT-BR", f"Fix salvo no dicionário:\n{source} → {target}", parent=root)
+            _make_button(actions, "Cancelar", dialog.destroy).pack(side="right", padx=(8, 0))
+            _make_button(actions, "Salvar fix", save_fix, primary=True).pack(side="right")
+            dialog.bind("<Return>", lambda _event: save_fix())
+            corrected_box.focus_set()
         def export_csv():
             path = filedialog.asksaveasfilename(
                 parent=root,
@@ -433,6 +501,7 @@ def open_main_window(parent, config: dict, *, initial_tab: str = "home"):
             messagebox.showinfo("Wispr PT-BR", f"Histórico exportado para:\n{path}", parent=root)
         _make_button(toolbar, "Buscar", do_search, primary=True).pack(side="left", padx=(8, 0))
         _make_button(toolbar, "Copiar", copy_selected).pack(side="left", padx=(8, 0))
+        _make_button(toolbar, "Criar fix", create_fix_from_selected, primary=True).pack(side="left", padx=(8, 0))
         _make_button(toolbar, "Exportar CSV", export_csv).pack(side="left", padx=(8, 0))
         search_entry.bind("<Return>", lambda _event: do_search())
         scroll, inner, _canvas = _make_scroll_frame(page, CARD_BG)

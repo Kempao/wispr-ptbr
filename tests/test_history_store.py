@@ -56,3 +56,26 @@ def test_history_store_exports_csv(tmp_path):
     exported = csv_path.read_text(encoding="utf-8-sig")
     assert "created_at,text,duration_seconds,model,language,pasted,source_audio" in exported
     assert '"texto com, vírgula"' in exported
+
+
+def test_history_store_updates_text_for_existing_transcription(tmp_path):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    row_id = store.add(
+        text="a sua lasarentinha",
+        duration_seconds=3,
+        model="base",
+        language="pt",
+        source_audio=None,
+        pasted=True,
+    )
+
+    assert store.update_text(row_id, "a sua lazarentinha") is True
+
+    rows = store.list(limit=1)
+    assert rows[0]["text"] == "a sua lazarentinha"
+
+
+def test_history_store_update_text_returns_false_for_missing_row(tmp_path):
+    store = HistoryStore(tmp_path / "history.sqlite3")
+
+    assert store.update_text(999, "texto corrigido") is False

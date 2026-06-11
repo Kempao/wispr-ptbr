@@ -41,13 +41,14 @@ Se o app ativo estiver rodando como Administrador, rode o Wispr PT-BR como Admin
 
 O Whisper local não é streaming real palavra por palavra no modelo usado aqui.
 
-A otimização implementada é pause-aware:
+A otimização implementada é pause-aware com agrupamento de contexto:
 
 - o microfone continua gravando enquanto você segura `Ctrl+Win`;
 - quando o app detecta uma pausa natural, salva aquele trecho como segmento;
-- esse segmento começa a ser transcrito em background;
+- segmentos curtos são agrupados antes de chamar o Whisper, para evitar interpretar uma palavra isolada sem contexto;
+- cada grupo usa as últimas palavras já transcritas como contexto, sem repetir esse texto;
 - quando você solta a hotkey, o app transcreve só o trecho final que ainda faltava;
-- no fim, junta os segmentos na ordem correta e cola uma única transcrição.
+- no fim, junta os grupos na ordem correta e cola uma única transcrição.
 
 Isso reduz principalmente a espera em ditados médios/longos. Em frases muito curtas, o ganho é menor porque quase tudo ainda acontece depois de soltar.
 
@@ -55,10 +56,13 @@ Configurações relevantes em `config.json`:
 
 ```json
 "pause_chunking_enabled": true,
-"pause_chunk_silence_seconds": 0.85,
+"pause_chunk_silence_seconds": 1.0,
 "pause_chunk_silence_rms": 0.008,
 "pause_chunk_min_seconds": 3.0,
-"pause_chunk_max_seconds": 18.0
+"pause_chunk_max_seconds": 22.0,
+"pause_chunk_group_segments": 2,
+"pause_chunk_group_min_seconds": 4.5,
+"pause_chunk_context_words": 18
 ```
 
 ## Modelo padrão
@@ -104,6 +108,26 @@ Também dá para abrir pela bandeja:
 
 - clique com botão direito no ícone do Wispr PT-BR;
 - clique em `Dicionário`.
+
+Correção rápida a partir do histórico:
+
+- abra `Histórico` no painel;
+- selecione a transcrição com erro;
+- clique em `Criar fix`;
+- edite a frase corrigindo só uma palavra/trecho, ou digite direto `errado > certo`;
+- salve: o app adiciona a substituição no dicionário e atualiza aquela linha do histórico.
+
+Exemplo direto:
+
+```text
+"lasarentinha" > "lazarentinha"
+```
+
+Também existe CLI:
+
+```powershell
+.\WisprPTBR.exe --fix-last '"lasarentinha" > "lazarentinha"'
+```
 
 ## Painel, histórico e logs
 
