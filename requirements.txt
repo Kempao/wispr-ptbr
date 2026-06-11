@@ -1,0 +1,10 @@
+faster-whisper
+openai-whisper
+sounddevice
+numpy
+pyperclip
+keyboard
+pystray
+Pillow
+PyInstaller
+pytest

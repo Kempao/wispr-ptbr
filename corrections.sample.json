@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "vocabulary": [
+    "Windows",
+    "Ctrl+Win",
+    "Windows Search",
+    "Explorer",
+    "OpenAI",
+    "Whisper",
+    "Wispr",
+    "ChatGPT",
+    "PT-BR",
+    "AM Engenharia"
+  ],
+  "replacements": [
+    {
+      "from": "Indos",
+      "to": "Windows"
+    }
+  ]
+}

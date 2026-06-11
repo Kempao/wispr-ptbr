@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Build/output
+build/
+dist/
+release/
+*.spec.bak
+*.7z
+*.zip
+*.exe
+
+# Runtime/user data
+config.json
+corrections.json
+history.sqlite3
+logs/
+recordings/
+models/
+*.wav
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
